@@ -1,0 +1,424 @@
+import csv
+import io
+import json
+import os
+import time
+import zipfile
+from datetime import datetime, time as dtime, timedelta
+from zoneinfo import ZoneInfo
+
+import requests
+from dotenv import load_dotenv
+
+from angel_auth import get_angel_session
+from scrip_master import get_nse_eq_universe
+
+load_dotenv()
+
+IST = ZoneInfo("Asia/Kolkata")
+REPLAY_DATE = datetime.now(IST).strftime("%Y-%m-%d")
+CACHE_FILE = f"candles_{REPLAY_DATE}.json"
+ALERTS_CSV = f"replay_alerts_{REPLAY_DATE}.csv"
+TRADES_CSV = f"replay_trades_{REPLAY_DATE}.csv"
+
+ANGEL_CANDLE_URL = "https://apiconnect.angelone.in/rest/secure/angelbroking/historical/v1/getCandleData"
+
+# Replay Config
+TOP_N_STOCKS = 2000             # Full filtered Bhavcopy list (~1,611 stocks)
+PLAYBACK_DELAY_SEC = 0.0        # Set to 0.2 or 0.5 to watch it scroll minute-by-minute
+MIN_PRICE = 20.0
+TURNOVER_PRE_10 = 2_00_00_000   # ₹2 Cr
+TURNOVER_POST_10 = 5_00_00_000  # ₹5 Cr
+OPEN_LOW_BUFFER = 0.0025        # 0.25%
+MAX_RANGE_PCT = 1.5             # 0% to 1.5%
+RISK_PER_TRADE = 1000.0         # ₹1,000 fixed risk
+
+
+def get_top_bhavcopy_stocks(universe: dict, top_n: int) -> list:
+    """Returns list of (token, symbol, prev_close) ranked by prior-day NSE turnover."""
+    sym_to_tok = {
+        info["symbol"].replace("-EQ", "").strip().upper(): (tok, info["symbol"])
+        for tok, info in universe.items()
+    }
+    now = datetime.now(IST)
+    for back_days in range(1, 6):
+        dt = now - timedelta(days=back_days)
+        if dt.weekday() >= 5:
+            continue
+        ymd = dt.strftime("%Y%m%d")
+        url = f"https://nsearchives.nseindia.com/content/cm/BhavCopy_NSE_CM_0_0_0_{ymd}_F_0000.csv.zip"
+        try:
+            resp = requests.get(
+                url,
+                headers={"User-Agent": "Mozilla/5.0", "Referer": "https://www.nseindia.com/"},
+                timeout=10,
+            )
+            if resp.status_code != 200:
+                continue
+            with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
+                csv_name = [n for n in zf.namelist() if n.endswith(".csv")][0]
+                lines = zf.read(csv_name).decode("utf-8").splitlines()
+
+            ranked = []
+            for row in csv.DictReader(lines):
+                if row.get("SctySrs") != "EQ":
+                    continue
+                match = sym_to_tok.get(row["TckrSymb"].strip().upper())
+                if not match:
+                    continue
+                cls_p = float(row.get("ClsPric") or 0)
+                trf_val = float(row.get("TtlTrfVal") or 0)
+                if cls_p >= 18.0 and trf_val >= 50_00_000:
+                    tok, full_sym = match
+                    ranked.append((trf_val, tok, full_sym, cls_p))
+
+            if len(ranked) >= 50:
+                ranked.sort(reverse=True)
+                selected = [(tok, sym, cls_p) for _, tok, sym, cls_p in ranked[:top_n]]
+                print(f"[Bhavcopy] Loaded {len(selected)} active stocks from {dt.strftime('%Y-%m-%d')}.")
+                return selected
+        except Exception:
+            continue
+
+    raise RuntimeError("Could not download NSE Bhavcopy for replay.")
+
+
+def fetch_1m_candles(http_session: requests.Session, angel_session: dict, token: str, symbol: str) -> dict:
+    """Fetches 09:15-15:15 1m candles safely with rate-limit cooldowns."""
+    auth = angel_session["auth_token"]
+    auth_header = auth if auth.startswith("Bearer ") else f"Bearer {auth}"
+    headers = {
+        "Authorization": auth_header,
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "X-UserType": "USER",
+        "X-SourceID": "WEB",
+        "X-ClientLocalIP": "127.0.0.1",
+        "X-ClientPublicIP": "127.0.0.1",
+        "X-MACAddress": "00:00:00:00:00:00",
+        "X-PrivateKey": angel_session["api_key"],
+    }
+    payload = {
+        "exchange": "NSE",
+        "symboltoken": token,
+        "interval": "ONE_MINUTE",
+        "fromdate": f"{REPLAY_DATE} 09:15",
+        "todate": f"{REPLAY_DATE} 15:15",
+    }
+
+    backoffs = (5.0, 15.0, 30.0, 60.0)
+    for attempt, delay in enumerate(backoffs, start=1):
+        time.sleep(1.2)
+        try:
+            resp = http_session.post(ANGEL_CANDLE_URL, json=payload, headers=headers, timeout=10)
+            body = resp.text.strip()
+            if resp.status_code in (403, 429, 500, 502, 503, 504) or not body.startswith("{"):
+                if attempt == len(backoffs):
+                    print(f"[History HTTP {resp.status_code}] {symbol}: {body[:60]!r}")
+                    return {}
+                print(f"  [Rate Limit] {symbol} HTTP {resp.status_code} — waiting {int(delay)}s...")
+                time.sleep(delay)
+                continue
+            data = resp.json()
+            if data.get("status") and data.get("data"):
+                out = {}
+                for c in data["data"]:
+                    hhmm = str(c[0])[11:16]
+                    out[hhmm] = [float(c[1]), float(c[2]), float(c[3]), float(c[4]), int(c[5])]
+                return out
+            return {}
+        except Exception as e:
+            if attempt == len(backoffs):
+                print(f"[History Error] {symbol}: {e}")
+                return {}
+            time.sleep(delay)
+    return {}
+
+
+class ReplayState:
+    def __init__(self, symbol: str, prev_close: float, candles_by_min: dict):
+        self.symbol = symbol
+        self.prev_close = prev_close
+        self.candles = candles_by_min
+        self.cum_vol = 0
+        self.open_5m_low = float("inf")
+        self.broken_5m_low = False
+        self.max_1m_high = 0.0
+        self.max_1m_vol = 0
+        self.peak_candle = None
+        self.window_lowest_low = None
+        self.sl_swing_high = 0.0
+        self.trade = None
+        self.last_close = prev_close
+
+
+def load_cache() -> dict:
+    if os.path.exists(CACHE_FILE):
+        try:
+            with open(CACHE_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return {}
+    return {}
+
+
+def save_cache(cache: dict):
+    with open(CACHE_FILE, "w", encoding="utf-8") as f:
+        json.dump(cache, f)
+
+
+def main():
+    universe = get_nse_eq_universe()
+    stocks = get_top_bhavcopy_stocks(universe, TOP_N_STOCKS)
+    cache = load_cache()
+
+    missing = [(tok, sym, cls_p) for tok, sym, cls_p in stocks if sym not in cache]
+    if missing:
+        angel_session = get_angel_session()
+        http_session = requests.Session()
+        print(
+            f"\n[Step 1/2] Downloading 09:15–15:15 1m candles for {len(missing)} stocks "
+            f"({len(stocks) - len(missing)} already cached)..."
+        )
+        try:
+            for i, (token, symbol, _) in enumerate(missing, start=1):
+                candles = fetch_1m_candles(http_session, angel_session, token, symbol)
+                if candles:
+                    cache[symbol] = candles
+                if i % 20 == 0 or i == len(missing):
+                    save_cache(cache)
+                    print(f"  Downloaded {i}/{len(missing)} new stocks (cache saved)...")
+        except KeyboardInterrupt:
+            save_cache(cache)
+            print("\nStopped early — progress saved to cache. Re-run anytime to resume.")
+            return
+    else:
+        print(f"\n[Step 1/2] All {len(stocks)} stocks loaded instantly from {CACHE_FILE}.")
+
+    states = []
+    all_minutes = set()
+    for _, symbol, prev_close in stocks:
+        candles = cache.get(symbol)
+        if candles:
+            states.append(ReplayState(symbol, prev_close, candles))
+            all_minutes.update(candles.keys())
+
+    timeline = sorted(all_minutes)
+    if not timeline:
+        print("No candle data available for replay.")
+        return
+
+    # Step 2: Replay chronologically minute-by-minute across all stocks
+    print(f"\n[Step 2/2] Starting live minute-by-minute replay ({timeline[0]} → {timeline[-1]})...\n")
+    alerts = []
+    trades = []
+
+    for hhmm in timeline:
+        c_time = dtime(int(hhmm[:2]), int(hhmm[3:5]))
+
+        for st in states:
+            c = st.candles.get(hhmm)
+            if not c:
+                continue
+
+            c_open, c_high, c_low, c_close, c_vol = c
+            st.last_close = c_close
+            st.cum_vol += c_vol
+
+            # Track opening 5m low (09:15 - 09:19)
+            if c_time < dtime(9, 20):
+                st.open_5m_low = min(st.open_5m_low, c_low)
+            else:
+                if st.open_5m_low < float("inf") and c_low < st.open_5m_low * (1.0 - OPEN_LOW_BUFFER):
+                    st.broken_5m_low = True
+                    st.peak_candle = None
+
+            # Manage existing pending/active trade for this stock
+            if st.trade is not None:
+                tr = st.trade
+                if tr["Status"] == "PENDING":
+                    if c_low <= tr["Entry"]:
+                        tr["Status"] = "ACTIVE"
+                        tr["Entry_Time"] = hhmm
+                        print(f"[{hhmm}] ▶️ TRIGGERED   {st.symbol:<14} @ {tr['Entry']:.2f} | Qty: {tr['Total_Qty']}")
+                    elif c_close > tr["Peak_High"]:
+                        tr["Status"] = "INVALIDATED"
+                        print(f"[{hhmm}] ⚠️ INVALIDATED {st.symbol:<14} closed {c_close:.2f} > Peak {tr['Peak_High']:.2f}")
+                        continue
+
+                if tr["Status"] == "ACTIVE":
+                    if tr["leg1_open"]:
+                        if c_high >= tr["SL1"]:
+                            tr["leg1_open"] = False
+                            tr["Exit1_Price"] = tr["SL1"]
+                            tr["Exit1_Reason"] = "SL1"
+                        elif c_low <= tr["TP1"]:
+                            tr["leg1_open"] = False
+                            tr["Exit1_Price"] = tr["TP1"]
+                            tr["Exit1_Reason"] = "TP1"
+                            tr["sl2_cur"] = tr["Entry"]
+                            print(f"[{hhmm}] 🎯 TP1 HIT     {st.symbol:<14} @ {tr['TP1']:.2f} | SL2 trailed to BE ({tr['Entry']:.2f})")
+
+                    if tr["leg2_open"]:
+                        if c_high >= tr["sl2_cur"]:
+                            tr["leg2_open"] = False
+                            tr["Exit2_Price"] = tr["sl2_cur"]
+                            tr["Exit2_Reason"] = "BE" if tr["sl2_cur"] == tr["Entry"] else "SL2"
+                        elif c_low <= tr["TP2"]:
+                            tr["leg2_open"] = False
+                            tr["Exit2_Price"] = tr["TP2"]
+                            tr["Exit2_Reason"] = "TP2"
+
+                    if not tr["leg1_open"] and not tr["leg2_open"]:
+                        tr["Status"] = "CLOSED"
+                        tr["Exit_Time"] = hhmm
+                        pnl1 = (tr["Entry"] - tr["Exit1_Price"]) * tr["Half_Qty"]
+                        pnl2 = (tr["Entry"] - tr["Exit2_Price"]) * tr["Half_Qty"]
+                        tr["Realized_PnL"] = round(pnl1 + pnl2, 2)
+                        print(
+                            f"[{hhmm}] 🏁 CLOSED      {st.symbol:<14} "
+                            f"{tr['Exit1_Reason']}/{tr['Exit2_Reason']} | PnL: ₹{tr['Realized_PnL']:.2f}"
+                        )
+                continue
+
+            # 09:15 candle: baseline only, never a peak candidate
+            if c_time < dtime(9, 16):
+                st.max_1m_high = max(st.max_1m_high, c_high)
+                st.max_1m_vol = max(st.max_1m_vol, c_vol)
+                continue
+
+            is_at_day_high = c_high >= st.max_1m_high
+            is_new_max_vol = c_vol > st.max_1m_vol
+            if c_high > st.max_1m_high:
+                st.max_1m_high = c_high
+            if is_new_max_vol:
+                st.max_1m_vol = c_vol
+
+            # Step 2: Check locked peak candle for first green trigger candle
+            if st.peak_candle is not None:
+                if c_close > st.peak_candle["high"]:
+                    st.peak_candle = None
+                else:
+                    st.window_lowest_low = min(st.window_lowest_low, c_low)
+                    st.sl_swing_high = max(st.sl_swing_high, c_high)
+
+                    if c_close > c_open:
+                        entry = round(st.window_lowest_low - 0.05, 2)
+                        sl1 = round(st.sl_swing_high + 0.05, 2)
+                        sl2 = round(st.max_1m_high + 0.05, 2)
+                        peak_high = st.peak_candle["high"]
+                        st.peak_candle = None
+
+                        risk_r = sl2 - entry
+                        if c_close > entry and risk_r > 0 and (sl1 - entry) > 0:
+                            range_pct = (risk_r / entry) * 100.0
+                            if 0.0 < range_pct <= MAX_RANGE_PCT:
+                                half_qty = int(RISK_PER_TRADE // ((sl1 - entry) + (sl2 - entry)))
+                                if half_qty > 0:
+                                    total_qty = half_qty * 2
+                                    tp1 = round(entry - risk_r, 2)
+                                    tp2 = round(entry - (2.0 * risk_r), 2)
+                                    alert = {
+                                        "Time": hhmm,
+                                        "Symbol": st.symbol,
+                                        "Entry": f"{entry:.2f}",
+                                        "SL1": f"{sl1:.2f}",
+                                        "SL2": f"{sl2:.2f}",
+                                        "TP1": f"{tp1:.2f}",
+                                        "TP2": f"{tp2:.2f}",
+                                        "Range_Pct": round(range_pct, 3),
+                                        "Total_Qty": total_qty,
+                                        "Half_Qty": half_qty,
+                                    }
+                                    alerts.append(alert)
+                                    st.trade = {
+                                        "Symbol": st.symbol,
+                                        "Status": "PENDING",
+                                        "Signal_Time": hhmm,
+                                        "Entry_Time": "",
+                                        "Exit_Time": "",
+                                        "Peak_High": peak_high,
+                                        "Entry": entry,
+                                        "SL1": sl1,
+                                        "SL2": sl2,
+                                        "TP1": tp1,
+                                        "TP2": tp2,
+                                        "Total_Qty": total_qty,
+                                        "Half_Qty": half_qty,
+                                        "leg1_open": True,
+                                        "leg2_open": True,
+                                        "sl2_cur": sl2,
+                                        "Exit1_Price": "",
+                                        "Exit1_Reason": "",
+                                        "Exit2_Price": "",
+                                        "Exit2_Reason": "",
+                                        "Realized_PnL": 0.0,
+                                    }
+                                    trades.append(st.trade)
+                                    print(
+                                        f"[{hhmm}] 🔴 COND-1     {st.symbol:<14} "
+                                        f"Sell: {entry:.2f} | Qty: {total_qty} | "
+                                        f"SL1: {sl1:.2f} | SL2: {sl2:.2f} | TP1: {tp1:.2f} | TP2: {tp2:.2f}"
+                                    )
+                        continue
+
+            # Step 1: Lock a fresh peak candle if filters pass
+            if is_at_day_high and is_new_max_vol:
+                if st.broken_5m_low:
+                    continue
+                if c_close <= MIN_PRICE or c_close <= st.prev_close:
+                    continue
+                turnover = st.cum_vol * c_close
+                min_turnover = TURNOVER_PRE_10 if c_time < dtime(10, 0) else TURNOVER_POST_10
+                if turnover < min_turnover:
+                    continue
+                st.peak_candle = {"high": c_high, "low": c_low}
+                st.window_lowest_low = c_low
+                st.sl_swing_high = 0.0
+
+        if PLAYBACK_DELAY_SEC > 0:
+            time.sleep(PLAYBACK_DELAY_SEC)
+
+    # EOD Square-Off at 15:15 for any still-open trades
+    for st in states:
+        tr = st.trade
+        if tr and tr["Status"] == "ACTIVE":
+            if tr["leg1_open"]:
+                tr["Exit1_Price"] = st.last_close
+                tr["Exit1_Reason"] = "EOD"
+            if tr["leg2_open"]:
+                tr["Exit2_Price"] = st.last_close
+                tr["Exit2_Reason"] = "EOD"
+            pnl1 = (tr["Entry"] - tr["Exit1_Price"]) * tr["Half_Qty"]
+            pnl2 = (tr["Entry"] - tr["Exit2_Price"]) * tr["Half_Qty"]
+            tr["Status"] = "CLOSED"
+            tr["Exit_Time"] = "15:15"
+            tr["Realized_PnL"] = round(pnl1 + pnl2, 2)
+            print(f"[15:15] 🏁 EOD CLOSE   {st.symbol:<14} EOD | PnL: ₹{tr['Realized_PnL']:.2f}")
+
+    # Save chronological CSV logs
+    if alerts:
+        with open(ALERTS_CSV, "w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=list(alerts[0].keys()))
+            writer.writeheader()
+            writer.writerows(alerts)
+        print(f"\nSaved {len(alerts)} chronological alerts to {ALERTS_CSV}")
+    else:
+        print("\nNo COND-1 alerts triggered in this replay batch.")
+
+    if trades:
+        cols = [
+            "Symbol", "Status", "Signal_Time", "Entry_Time", "Exit_Time",
+            "Entry", "SL1", "SL2", "TP1", "TP2", "Total_Qty", "Half_Qty",
+            "Exit1_Price", "Exit1_Reason", "Exit2_Price", "Exit2_Reason", "Realized_PnL"
+        ]
+        with open(TRADES_CSV, "w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore")
+            writer.writeheader()
+            writer.writerows(trades)
+        net_pnl = sum(t["Realized_PnL"] for t in trades if t["Status"] == "CLOSED")
+        print(f"Saved {len(trades)} trades to {TRADES_CSV} | Net Simulated PnL: ₹{net_pnl:.2f}")
+
+
+if __name__ == "__main__":
+    main()
