@@ -44,6 +44,7 @@ OPEN_LOW_BUFFER = 0.0025        # 0.25%
 MAX_RANGE_PCT = 1.5             # 0% to 1.5%
 RISK_PER_TRADE = 1000.0         # ₹1,000 fixed risk
 EOD_SQUAREOFF_TIME = dtime(15, 15)
+EOD_SUMMARY_TIME = dtime(15, 20)
 
 
 # ==========================================
@@ -120,6 +121,29 @@ def send_telegram(msg: str, parse_mode: str = None, reply_markup: dict = None):
     threading.Thread(target=_worker, daemon=True).start()
 
 
+def send_telegram_document(filepath: str, caption: str = ""):
+    """Attaches a CSV/Excel-ready report file directly to the Telegram chat."""
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID or not os.path.exists(filepath):
+        return
+
+    def _worker():
+        global _cached_tg_ip
+        try:
+            url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendDocument"
+            with open(filepath, "rb") as doc:
+                requests.post(
+                    url,
+                    data={"chat_id": TELEGRAM_CHAT_ID, "caption": caption},
+                    files={"document": (os.path.basename(filepath), doc, "text/csv")},
+                    timeout=15,
+                )
+        except Exception as e:
+            _cached_tg_ip = None
+            print(f"[Telegram Doc Warning] {type(e).__name__}: {e}")
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
 def append_csv(filepath: str, headers: list, row: dict):
     file_exists = os.path.exists(filepath)
     with open(filepath, "a", newline="", encoding="utf-8") as f:
@@ -144,6 +168,7 @@ class PaperTradeEngine:
         self.pending = {}
         self.active = {}
         self.closed = []
+        self.alerts_count = 0
         self.on_sell_confirmed = on_sell_confirmed
 
     def start_telegram_listener(self):
@@ -320,6 +345,7 @@ class PaperTradeEngine:
                 "tg_msg": tg_msg,
             }
             self.pending[token] = setup
+            self.alerts_count += 1
 
             console_msg = (
                 f"\n[COND-1 SHORT ALERT] {symbol} @ {sig_time} (LTP: {live_ltp:.2f})\n"
@@ -434,6 +460,44 @@ class PaperTradeEngine:
                     trade["exit2_reason"] = "EOD"
                 self._finalize_trade(token)
 
+    def send_eod_summary(self):
+        """Posts daily paper PnL summary and attaches Excel-ready CSV files to Telegram."""
+        with self.lock:
+            closed = list(self.closed)
+            alerts_count = self.alerts_count
+
+        total_trades = len(closed)
+        total_pnl = round(sum(float(r["Realized_PnL"]) for r in closed), 2)
+        wins = sum(1 for r in closed if float(r["Realized_PnL"]) > 0)
+        losses = sum(1 for r in closed if float(r["Realized_PnL"]) < 0)
+        breakeven = total_trades - wins - losses
+        pnl_sign = "+" if total_pnl > 0 else ""
+
+        lines = [
+            f"📊 <b>EOD PAPER SUMMARY ({TODAY})</b>",
+            f"Alerts Sent: <b>{alerts_count}</b> | Closed Trades: <b>{total_trades}</b>",
+            f"Win / Loss / BE: <b>{wins}W / {losses}L / {breakeven}BE</b>",
+            f"Net Paper PnL: <b>₹{pnl_sign}{total_pnl:.2f}</b>",
+        ]
+        if closed:
+            lines.append("")
+            for r in closed:
+                sym = html.escape(r["Symbol"].replace("-EQ", ""))
+                rpnl = float(r["Realized_PnL"])
+                s = "+" if rpnl > 0 else ""
+                lines.append(
+                    f"• <code>{sym}</code>: ₹{s}{rpnl:.2f} ({r['Exit1_Reason']}/{r['Exit2_Reason']})"
+                )
+
+        summary_msg = "\n".join(lines)
+        print(f"\n[EOD SUMMARY {TODAY}] Alerts: {alerts_count} | Trades: {total_trades} | Net PnL: ₹{pnl_sign}{total_pnl:.2f}")
+        send_telegram(summary_msg, parse_mode="HTML")
+
+        if os.path.exists(ALERTS_CSV):
+            send_telegram_document(ALERTS_CSV, caption=f"COND-1 Alerts ({TODAY})")
+        if os.path.exists(TRADES_CSV):
+            send_telegram_document(TRADES_CSV, caption=f"COND-1 Paper Trades ({TODAY})")
+
     def _finalize_trade(self, token: str):
         trade = self.active.pop(token)
         pnl1 = (trade["entry"] - trade["exit1_price"]) * trade["half_qty"]
@@ -497,7 +561,7 @@ class SymbolState:
 
 
 def handle_confirmed_sell(setup: dict):
-    """Hook triggered when you tap 'Yes' in Telegram. Wire Fyers or Flattrade execution here."""
+    """Hook triggered when you tap 'Yes' in Telegram. Wire Flattrade execution here."""
     print(f"[EXECUTION HOOK] Ready to route {setup['clean_symbol']} | Entry: {setup['entry']} | Qty: {setup['total_qty']}")
 
 
@@ -511,6 +575,7 @@ class AngelCond1Scanner:
         }
         self.engine = PaperTradeEngine(on_sell_confirmed=handle_confirmed_sell)
         self.squared_off = False
+        self.summary_sent = False
         self.sockets = []
         self.chunks = []
         self.session = None
@@ -799,7 +864,7 @@ class AngelCond1Scanner:
         if ts.time() < dtime(9, 15):
             return
 
-        if ts.time() >= EOD_SQUAREOFF_TIME and not self.squared_off:
+        if dtime(15, 15) <= ts.time() < dtime(15, 30) and not self.squared_off:
             self.squared_off = True
             ltp_map = {t: s.ltp for t, s in self.states.items()}
             self.engine.square_off_all(ltp_map)
@@ -920,6 +985,13 @@ class AngelCond1Scanner:
             while True:
                 time.sleep(5)
                 ts = now_ist()
+                if dtime(15, 15) <= ts.time() < dtime(15, 30) and not self.squared_off:
+                    self.squared_off = True
+                    ltp_map = {t: s.ltp for t, s in self.states.items()}
+                    self.engine.square_off_all(ltp_map)
+                if dtime(15, 20) <= ts.time() < dtime(15, 35) and not self.summary_sent:
+                    self.summary_sent = True
+                    self.engine.send_eod_summary()
                 if dtime(9, 15) <= ts.time() < dtime(15, 30):
                     if time.time() - self.last_tick_ts > 15.0:
                         print("[Watchdog] Tick stall >15s detected. Reconnecting WebSockets...")
